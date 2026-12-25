@@ -56,8 +56,7 @@ pip install -r requirements.txt
 python src/main.py
 ```
 
-Truy cập giao diện Web tại: `http://127.0.0.1:8000` (hoặc tài liệu Swagger API tại `http://127.0.0.1:8000/docs`).
-
+Truy cập giao diện Web tại: `http://127.0.0.1:8000` (hoặc tài liệu Swagger API tại `http://127.0.0.1:8000/docs`) hoặc truy cập trang web https://prj1-987s.onrender.com/ demo nhanh 
 ---
 
 ## 4. Chạy Pipeline thực nghiệm
