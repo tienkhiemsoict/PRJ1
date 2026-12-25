@@ -2,7 +2,9 @@ import asyncio
 import json
 import math
 import os
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
@@ -56,6 +58,7 @@ except ImportError:
 
 
 THRESHOLD_N = 15
+MAP_UPDATE_INTERVAL = 20  # [SỬA A] Chu kỳ cập nhật bản đồ sau mỗi 20 thế hệ/bước
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data" / "CVRPLIB"
 DEFAULT_CENTER = (21.0045, 105.8431)  # Khu vực Bách Khoa Hà Nội
@@ -159,10 +162,10 @@ ALGO_REGISTRY = {
     "branch_and_bound": (solve_bt, True, ("time_limit", "max_customers")),
     "dp": (solve_dp, True, ("max_customers",)),
     "dynamic_programming": (solve_dp, True, ("max_customers",)),
-    "sa": (solve_sa, False, ("t_init", "t_min", "cooling_rate", "iters_per_temp", "seed", "return_history", "progress_callback")),
-    "simulated_annealing": (solve_sa, False, ("t_init", "t_min", "cooling_rate", "iters_per_temp", "seed", "return_history", "progress_callback")),
-    "ga": (solve_ga, False, ("pop_size", "generations", "crossover_rate", "mutation_rate", "tournament_size", "elite_size", "seed", "return_history", "progress_callback")),
-    "genetic_algorithm": (solve_ga, False, ("pop_size", "generations", "crossover_rate", "mutation_rate", "tournament_size", "elite_size", "seed", "return_history", "progress_callback")),
+    "sa": (solve_sa, False, ("t_init", "t_min", "cooling_rate", "iters_per_temp", "seed", "return_history", "progress_callback", "stop_event")),
+    "simulated_annealing": (solve_sa, False, ("t_init", "t_min", "cooling_rate", "iters_per_temp", "seed", "return_history", "progress_callback", "stop_event")),
+    "ga": (solve_ga, False, ("pop_size", "generations", "crossover_rate", "mutation_rate", "tournament_size", "elite_size", "seed", "return_history", "progress_callback", "stop_event")),
+    "genetic_algorithm": (solve_ga, False, ("pop_size", "generations", "crossover_rate", "mutation_rate", "tournament_size", "elite_size", "seed", "return_history", "progress_callback", "stop_event")),
 }
 
 BASE_FIELDS = {"file_path", "file_content", "depot", "customers", "capacity", "num_trucks"}
@@ -234,14 +237,21 @@ def _build_instance_from_points(
 
 
 def _resolve_vrp_path(file_path: str) -> Path:
+    # [SỬA D] Chuẩn hóa và chặn path traversal khỏi DATA_DIR
+    data_root = DATA_DIR.resolve()
+    raw = Path(file_path)
     candidates = [
-        Path(file_path),
-        DATA_DIR / file_path,
-        DATA_DIR / f"{file_path}.vrp",
+        raw,
+        DATA_DIR / raw.name,
+        DATA_DIR / f"{raw.stem}.vrp",
     ]
     for path in candidates:
-        if path.is_file():
-            return path
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved.is_file() and (resolved == data_root or data_root in resolved.parents):
+            return resolved
     raise HTTPException(status_code=404, detail=f"File not found: {file_path}")
 
 
@@ -410,7 +420,6 @@ def health_check():
 def list_instances():
     results = []
 
-    # 1. Các bộ dữ liệu mẫu / đã lưu từ SQLite (ưu tiên hiển thị đầu danh sách để demo nhanh)
     for ds in list_customer_datasets():
         is_exact = ds["dimension"] <= THRESHOLD_N
         results.append({
@@ -426,7 +435,6 @@ def list_instances():
             "recommended_algorithm": "exact (backtracking/dp)" if is_exact else "metaheuristic (sa/ga)"
         })
 
-    # 2. Các bộ dữ liệu chuẩn CVRPLIB
     if DATA_DIR.exists():
         for f in sorted(DATA_DIR.glob("*.vrp")):
             try:
@@ -568,57 +576,110 @@ def compare_algorithms(req: UnifiedSolveRequest):
 @app.websocket("/ws/solve")
 async def websocket_solve(websocket: WebSocket):
     await websocket.accept()
+    stop_event = threading.Event()
+    listener_task: Optional[asyncio.Task] = None  # [SỬA B] Theo dõi task lắng nghe lệnh stop từ client
+
     try:
         payload = await websocket.receive_json()
+        if isinstance(payload, dict) and payload.get("action") == "stop":  # [SỬA B]
+            return
+
         req = UnifiedSolveRequest(**payload)
         inst = resolve_instance(req)
         params = dict(req.params)
         map_coords = _instance_to_map_coords(inst)
-        loop = asyncio.get_running_loop()
-        queue: asyncio.Queue = asyncio.Queue()
+        msg_queue: queue.Queue = queue.Queue(maxsize=64)  # [SỬA B] Giới hạn queue tránh dồn frame
+
+        algo_norm = req.algorithm.lower().replace("-", "_")  # [SỬA B]
+        is_meta = algo_norm in {
+            "sa", "simulated_annealing", "ga", "genetic_algorithm",
+            "auto" if inst.dimension > THRESHOLD_N else ""
+        }
+        last_sent_step = {"value": -1}  # [SỬA B]
+
+        def _enqueue_latest(item: Tuple[str, Dict[str, Any]]) -> None:  # [SỬA B] Drop frame cũ khi queue đầy
+            if msg_queue.full():
+                try:
+                    msg_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                msg_queue.put_nowait(item)
+            except queue.Full:
+                pass
 
         def on_progress(step: int, best_dist: float, routes: Optional[List[List[int]]]):
+            if stop_event.is_set():
+                return
+            if step != 1 and (step % MAP_UPDATE_INTERVAL != 0):  # [SỬA B] Chỉ gửi cập nhật mỗi 20 thế hệ/bước
+                return
+            if step == last_sent_step["value"]:  # [SỬA B]
+                return
+            last_sent_step["value"] = step
+
             msg: Dict[str, Any] = {
                 "type": "progress",
                 "generation": step,
                 "best_fitness": best_dist,
+                "interval": MAP_UPDATE_INTERVAL,  # [SỬA B]
             }
             if routes is not None:
                 msg["paths"] = [
                     [[map_coords[nid][0], map_coords[nid][1]] for nid in r if nid in map_coords]
                     for r in routes
                 ]
-            loop.call_soon_threadsafe(queue.put_nowait, msg)
-            time.sleep(0.002)  # Nhả GIL để event loop gửi gói WebSocket ngay lập tức
+            _enqueue_latest(("progress", msg))  # [SỬA B]
+            time.sleep(0)
 
-        if inst.dimension > THRESHOLD_N:
+        if inst.dimension > THRESHOLD_N and is_meta:  # [SỬA B] Chỉ gắn callback cho metaheuristic
             params["return_history"] = True
+            params.setdefault("report_interval", MAP_UPDATE_INTERVAL)  # [SỬA B]
             params["progress_callback"] = on_progress
+            params["stop_event"] = stop_event
 
-        async def sender():
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                await websocket.send_json(item)
+        async def _listen_client_stop():  # [SỬA B] Nhận lệnh dừng từ UI qua WebSocket
+            try:
+                while not stop_event.is_set():
+                    data = await websocket.receive_json()
+                    if isinstance(data, dict) and data.get("action") == "stop":
+                        stop_event.set()
+                        break
+            except WebSocketDisconnect:
+                stop_event.set()
+            except Exception:
+                pass
 
-        sender_task = asyncio.create_task(sender())
-        try:
-            res = await asyncio.to_thread(_dispatch_solve, req.algorithm, inst, params)
-        finally:
-            await queue.put(None)
-            await sender_task
+        listener_task = asyncio.create_task(_listen_client_stop())  # [SỬA B]
 
-        await websocket.send_json({
-            "type": "complete",
-            "result": res
-        })
+        def solver_worker():
+            try:
+                res = _dispatch_solve(req.algorithm, inst, params)
+                _enqueue_latest(("complete", {"type": "complete", "result": res}))  # [SỬA B]
+            except Exception as exc:
+                detail = getattr(exc, "detail", str(exc))
+                _enqueue_latest(("error", {"type": "error", "detail": detail}))  # [SỬA B]
+
+        solver_thread = threading.Thread(target=solver_worker, daemon=True)
+        solver_thread.start()
+
+        while True:
+            kind, data = await asyncio.to_thread(msg_queue.get)
+            await websocket.send_json(data)
+            if kind in ("complete", "error"):
+                break
     except WebSocketDisconnect:
-        pass
+        stop_event.set()
     except Exception as exc:
+        stop_event.set()
         detail = getattr(exc, "detail", str(exc))
-        await websocket.send_json({"type": "error", "detail": detail})
+        try:
+            await websocket.send_json({"type": "error", "detail": detail})
+        except Exception:
+            pass
     finally:
+        stop_event.set()
+        if listener_task is not None:  # [SỬA B]
+            listener_task.cancel()
         try:
             await websocket.close()
         except Exception:

@@ -444,15 +444,23 @@ async function calculateRoute() {
 }
 
 function drawRealtimePaths(paths) {
-    appState.clearRoutes();
-    (paths || []).forEach((coords, i) => {
-        if (!coords || coords.length < 2) return;
-        const line = L.polyline(coords, {
-            color: CONFIG.COLORS[i % CONFIG.COLORS.length],
-            weight: 3,
-            opacity: 0.75
-        }).addTo(appState.map);
-        appState.routeLines.push(line);
+    const validPaths = (paths || []).filter(coords => coords && coords.length >= 2);
+    // Tái sử dụng các polyline có sẵn để tránh xóa/tạo lại layer liên tục gây lag
+    while (appState.routeLines.length > validPaths.length) {
+        const oldLine = appState.routeLines.pop();
+        appState.map.removeLayer(oldLine);
+    }
+    validPaths.forEach((coords, i) => {
+        if (appState.routeLines[i]) {
+            appState.routeLines[i].setLatLngs(coords);
+        } else {
+            const line = L.polyline(coords, {
+                color: CONFIG.COLORS[i % CONFIG.COLORS.length],
+                weight: 3,
+                opacity: 0.75
+            }).addTo(appState.map);
+            appState.routeLines.push(line);
+        }
     });
 }
 
@@ -460,6 +468,29 @@ function trySolveViaWebSocket(payload, myRunId) {
     return new Promise(resolve => {
         let handled = false;
         let lastStep = 0;
+        let rafPending = false;
+        let latestPaths = null;
+        let latestStatusText = null;
+        let latestChartDirty = false;
+        let isCompleted = false;
+
+        const flushVisual = () => {
+            rafPending = false;
+            if (isCompleted || myRunId !== appState.runId) return;
+            if (latestStatusText) {
+                updateStatus(latestStatusText, '#003a60');
+                latestStatusText = null;
+            }
+            if (latestPaths) {
+                drawRealtimePaths(latestPaths);
+                latestPaths = null;
+            }
+            if (latestChartDirty && appState.convChart) {
+                appState.convChart.update('none');
+                latestChartDirty = false;
+            }
+        };
+
         try {
             const ws = new WebSocket(CONFIG.API.WS_URL);
             appState.activeWs = ws;
@@ -480,22 +511,28 @@ function trySolveViaWebSocket(payload, myRunId) {
                     if (msg.generation < lastStep) return;
                     lastStep = msg.generation;
                     appState.history.push(msg.best_fitness);
-                    updateStatus(`Bước ${msg.generation}: Chi phí ${msg.best_fitness}`, '#003a60');
+                    latestStatusText = `Thế hệ ${msg.generation}: Chi phí ${msg.best_fitness}`;
                     if (msg.paths) {
-                        drawRealtimePaths(msg.paths);
+                        latestPaths = msg.paths;
                     }
                     if (appState.convChart) {
                         appState.convChart.data.labels.push(msg.generation);
                         appState.convChart.data.datasets[0].data.push(msg.best_fitness);
-                        appState.convChart.update('none');
+                        latestChartDirty = true;
+                    }
+                    if (!rafPending) {
+                        rafPending = true;
+                        requestAnimationFrame(flushVisual);
                     }
                 } else if (msg.type === 'complete') {
                     handled = true;
+                    isCompleted = true;
                     if (appState.activeWs === ws) appState.activeWs = null;
                     await handleSolveSuccess(msg.result);
                     resolve(true);
                 } else if (msg.type === 'error') {
                     handled = true;
+                    isCompleted = true;
                     if (appState.activeWs === ws) appState.activeWs = null;
                     updateStatus(`Lỗi: ${msg.detail}`, '#bc1e1e');
                     resolve(true);
@@ -503,11 +540,13 @@ function trySolveViaWebSocket(payload, myRunId) {
             };
 
             ws.onerror = () => {
+                isCompleted = true;
                 if (appState.activeWs === ws) appState.activeWs = null;
                 if (!handled) resolve(myRunId !== appState.runId);
             };
 
             ws.onclose = () => {
+                isCompleted = true;
                 if (appState.activeWs === ws) appState.activeWs = null;
                 if (!handled) resolve(myRunId !== appState.runId);
             };

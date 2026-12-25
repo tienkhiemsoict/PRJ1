@@ -26,7 +26,8 @@ def solve_cvrp(
     iters_per_temp: int = 350,
     seed: Optional[int] = None,
     return_history: bool = False,
-    progress_callback: Optional[Callable[[int, float, Optional[List[List[int]]]], None]] = None
+    progress_callback: Optional[Callable[[int, float, Optional[List[List[int]]]], None]] = None,
+    stop_event: Optional[Any] = None
 ) -> Dict[str, Any]:
     if seed is not None:
         random.seed(seed)
@@ -133,9 +134,10 @@ def solve_cvrp(
 
     t = t_init
     step = 0
-    last_emit_time = 0.0
-    last_emitted_cost = float("inf")
+    dirty_routes = True
     while t > t_min and n > 1:
+        if stop_event is not None and stop_event.is_set():
+            break
         step += 1
         for _ in range(iters_per_temp):
             new_tour = curr_tour[:]
@@ -160,21 +162,19 @@ def solve_cvrp(
                     best_cost = curr_cost
                     best_tour = curr_tour[:]
                     best_routes = new_routes
+                    dirty_routes = True
 
         t *= cooling_rate
         if return_history:
             history.append(best_cost)
 
-        if progress_callback is not None:
-            now = time.time()
-            if step == 1 or (now - last_emit_time) >= 0.18 or t <= t_min:
-                last_emit_time = now
-                emit_dist = sum(_calc_route_dist(r) for r in best_routes)
-                if best_cost < last_emitted_cost:
-                    last_emitted_cost = best_cost
-                    progress_callback(step, emit_dist, best_routes)
-                else:
-                    progress_callback(step, emit_dist, None)
+        if progress_callback is not None and (step == 1 or step % 20 == 0 or t <= t_min):
+            emit_dist = sum(_calc_route_dist(r) for r in best_routes)
+            if dirty_routes:
+                dirty_routes = False
+                progress_callback(step, emit_dist, [r[:] for r in best_routes])
+            else:
+                progress_callback(step, emit_dist, None)
 
     elapsed_time = round(time.time() - start_time, 4)
     final_distance = sum(_calc_route_dist(r) for r in best_routes)

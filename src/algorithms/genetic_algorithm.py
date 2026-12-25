@@ -27,7 +27,8 @@ def solve_cvrp(
     elite_size: int = 3,
     seed: Optional[int] = None,
     return_history: bool = False,
-    progress_callback: Optional[Callable[[int, float, Optional[List[List[int]]]], None]] = None
+    progress_callback: Optional[Callable[[int, float, Optional[List[List[int]]]], None]] = None,
+    stop_event: Optional[Any] = None
 ) -> Dict[str, Any]:
     if seed is not None:
         random.seed(seed)
@@ -146,33 +147,33 @@ def solve_cvrp(
     pop = [random.sample(customers, n) for _ in range(pop_size)]
     best_ind = pop[0][:]
     best_cost = float("inf")
+    best_routes_cache: Optional[List[List[int]]] = None
+    best_dist_cache: float = 0.0
+    dirty_routes = False
     history: List[float] = []
-    last_emit_time = 0.0
-    last_emitted_cost = float("inf")
 
     for gen in range(generations):
+        if stop_event is not None and stop_event.is_set():
+            break
+
         costs = [split_routes(ind)[1] for ind in pop]
         for ind, c in zip(pop, costs):
             if c < best_cost:
                 best_cost = c
                 best_ind = ind[:]
+                dirty_routes = True
 
         if return_history:
             history.append(best_cost)
 
-        if progress_callback is not None:
-            now = time.time()
-            if gen == 0 or (now - last_emit_time) >= 0.18 or gen == generations - 1:
-                last_emit_time = now
-                if best_cost < last_emitted_cost:
-                    last_emitted_cost = best_cost
-                    emit_routes, _ = split_routes(best_ind)
-                    emit_dist = sum(_calc_route_dist(r) for r in emit_routes)
-                    progress_callback(gen + 1, emit_dist, emit_routes)
-                else:
-                    emit_routes, _ = split_routes(best_ind)
-                    emit_dist = sum(_calc_route_dist(r) for r in emit_routes)
-                    progress_callback(gen + 1, emit_dist, None)
+        if progress_callback is not None and (gen == 0 or (gen + 1) % 20 == 0 or gen == generations - 1):
+            if dirty_routes or best_routes_cache is None:
+                best_routes_cache, _ = split_routes(best_ind)
+                best_dist_cache = sum(_calc_route_dist(r) for r in best_routes_cache)
+                dirty_routes = False
+                progress_callback(gen + 1, best_dist_cache, [r[:] for r in best_routes_cache])
+            else:
+                progress_callback(gen + 1, best_dist_cache, None)
 
         ranked = sorted(zip(pop, costs), key=lambda x: x[1])
         new_pop = [ranked[k][0][:] for k in range(min(elite_size, pop_size))]
